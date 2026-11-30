@@ -1,0 +1,16 @@
+# Vývoj B proti mocku ParkData. Až poběží skutečné A, nastavte PARKDATA_URL na něj
+# (ideálně oba projekty v jednom compose se sdílenou sítí).
+services:
+  kam-zaparkovat:
+    build: .
+    ports: ["3000:3000"]
+    env_file: [.env.example]
+    environment:
+      PARKDATA_URL: http://parkdata-mock:4000
+    depends_on: [parkdata-mock]
+
+  parkdata-mock:
+    build: .
+    command: ["node", "dist/mock/run.js"]
+    ports: ["4000:4000"]
+    env_file: [.env.example]
