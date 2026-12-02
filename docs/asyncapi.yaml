@@ -1,0 +1,376 @@
+asyncapi: 3.0.0
+info:
+  title: Kam zaparkovat – WebSocket API
+  version: 1.0.0
+  description: |
+    Živá doporučení parkovišť pro řidiče. Prohlížeč pošle polohu a cíl, server průběžně
+    posílá parkoviště seřazená podle skóre (pravděpodobnost volného místa z ParkData,
+    chůze do cíle, jízda).
+
+    Lidsky čitelný popis, stavový automat a sekvenční diagramy: [websocket.md](websocket.md).
+    Implementace serveru: `src/ws/protocol.ts` (validace) a `src/ws/gateway.ts`.
+
+    Pravidla:
+    - autentizace tokenem v query (`/ws?token=…`) nebo první zprávou `auth` do 5 s, jinak zavření kódem 4001
+    - klient posílá `ping` každých 15 s, server zavře spojení kódem 4000 po 30 s ticha
+    - chyba ve zprávě spojení nezavírá (kromě autentizace)
+    - relace žije jen po dobu spojení; po znovupřipojení ji klient obnoví (`subscribe`, případně `choose`)
+    - časy v UTC (ISO 8601 se `Z`)
+
+servers:
+  local:
+    host: localhost:3000
+    protocol: ws
+    pathname: /ws
+    description: Vývojový server (`npm run dev`).
+    bindings:
+      ws:
+        query:
+          type: object
+          properties:
+            token:
+              type: string
+              description: Přístupový token (WS_TOKENS). Když chybí, musí přijít zpráva `auth`.
+
+channels:
+  session:
+    address: /ws
+    title: Relace řidiče
+    description: Jedno spojení = jedna relace se stavovým automatem SEARCHING → NAVIGATING → PARKED / CANCELLED.
+    messages:
+      auth: { $ref: '#/components/messages/auth' }
+      subscribe: { $ref: '#/components/messages/subscribe' }
+      positionUpdate: { $ref: '#/components/messages/positionUpdate' }
+      choose: { $ref: '#/components/messages/choose' }
+      parked: { $ref: '#/components/messages/parked' }
+      cancel: { $ref: '#/components/messages/cancel' }
+      ping: { $ref: '#/components/messages/ping' }
+      authOk: { $ref: '#/components/messages/authOk' }
+      recommendations: { $ref: '#/components/messages/recommendations' }
+      lotUpdate: { $ref: '#/components/messages/lotUpdate' }
+      stateChanged: { $ref: '#/components/messages/stateChanged' }
+      warning: { $ref: '#/components/messages/warning' }
+      error: { $ref: '#/components/messages/error' }
+      pong: { $ref: '#/components/messages/pong' }
+
+operations:
+  clientAuth:
+    action: receive
+    channel: { $ref: '#/channels/session' }
+    summary: Přihlášení zprávou (jen když token není v query).
+    messages: [{ $ref: '#/channels/session/messages/auth' }]
+    reply:
+      channel: { $ref: '#/channels/session' }
+      messages:
+        - $ref: '#/channels/session/messages/authOk'
+        - $ref: '#/channels/session/messages/error'
+  clientSubscribe:
+    action: receive
+    channel: { $ref: '#/channels/session' }
+    summary: Začátek hledání nebo změna cíle (ne ve stavu NAVIGATING).
+    messages: [{ $ref: '#/channels/session/messages/subscribe' }]
+  clientPositionUpdate:
+    action: receive
+    channel: { $ref: '#/channels/session' }
+    summary: Průběžná poloha řidiče (server přepočítává max. 1× za 3 s).
+    messages: [{ $ref: '#/channels/session/messages/positionUpdate' }]
+  clientChoose:
+    action: receive
+    channel: { $ref: '#/channels/session' }
+    summary: „Jedu sem“ → NAVIGATING.
+    messages: [{ $ref: '#/channels/session/messages/choose' }]
+  clientParked:
+    action: receive
+    channel: { $ref: '#/channels/session' }
+    summary: „Zaparkoval jsem“ → PARKED, server pošle do ParkData událost arrival.
+    messages: [{ $ref: '#/channels/session/messages/parked' }]
+  clientCancel:
+    action: receive
+    channel: { $ref: '#/channels/session' }
+    summary: „Zrušit“ → CANCELLED.
+    messages: [{ $ref: '#/channels/session/messages/cancel' }]
+  clientPing:
+    action: receive
+    channel: { $ref: '#/channels/session' }
+    summary: Heartbeat klienta (každých 15 s).
+    messages: [{ $ref: '#/channels/session/messages/ping' }]
+    reply:
+      channel: { $ref: '#/channels/session' }
+      messages: [{ $ref: '#/channels/session/messages/pong' }]
+  serverAuthOk:
+    action: send
+    channel: { $ref: '#/channels/session' }
+    summary: Spojení je přihlášené.
+    messages: [{ $ref: '#/channels/session/messages/authOk' }]
+  serverRecommendations:
+    action: send
+    channel: { $ref: '#/channels/session' }
+    summary: Seřazená doporučení (po subscribe, position_update, změně dat a každých PARKDATA_POLL_MS).
+    messages: [{ $ref: '#/channels/session/messages/recommendations' }]
+  serverLotUpdate:
+    action: send
+    channel: { $ref: '#/channels/session' }
+    summary: Změna obsazenosti parkoviště v okolí cíle.
+    messages: [{ $ref: '#/channels/session/messages/lotUpdate' }]
+  serverStateChanged:
+    action: send
+    channel: { $ref: '#/channels/session' }
+    summary: Přechod stavového automatu relace.
+    messages: [{ $ref: '#/channels/session/messages/stateChanged' }]
+  serverWarning:
+    action: send
+    channel: { $ref: '#/channels/session' }
+    summary: Výpadek / obnovení ParkData.
+    messages: [{ $ref: '#/channels/session/messages/warning' }]
+  serverError:
+    action: send
+    channel: { $ref: '#/channels/session' }
+    summary: Chyba ve zprávě klienta.
+    messages: [{ $ref: '#/channels/session/messages/error' }]
+
+components:
+  messages:
+    # ---------------------------------------------------------------- klient → server
+    auth:
+      name: auth
+      title: Přihlášení
+      payload:
+        type: object
+        required: [type, token]
+        properties:
+          type: { const: auth }
+          token: { type: string, minLength: 1 }
+      examples:
+        - payload: { type: auth, token: dev-token }
+
+    subscribe:
+      name: subscribe
+      title: Poloha a cíl
+      payload:
+        type: object
+        required: [type, position, destination]
+        properties:
+          type: { const: subscribe }
+          position: { $ref: '#/components/schemas/LatLon' }
+          destination: { $ref: '#/components/schemas/LatLon' }
+      examples:
+        - payload:
+            type: subscribe
+            position: { lat: 50.075, lon: 14.41 }
+            destination: { lat: 50.0875, lon: 14.4275 }
+
+    positionUpdate:
+      name: position_update
+      title: Průběžná poloha
+      payload:
+        type: object
+        required: [type, position]
+        properties:
+          type: { const: position_update }
+          position: { $ref: '#/components/schemas/LatLon' }
+
+    choose:
+      name: choose
+      title: Jedu sem
+      payload:
+        type: object
+        required: [type, lotId]
+        properties:
+          type: { const: choose }
+          lotId: { type: string, minLength: 1, example: slovansky-dum }
+
+    parked:
+      name: parked
+      title: Zaparkoval jsem
+      payload:
+        type: object
+        required: [type]
+        properties:
+          type: { const: parked }
+
+    cancel:
+      name: cancel
+      title: Zrušit
+      payload:
+        type: object
+        required: [type]
+        properties:
+          type: { const: cancel }
+
+    ping:
+      name: ping
+      title: Heartbeat
+      payload:
+        type: object
+        required: [type]
+        properties:
+          type: { const: ping }
+
+    # ---------------------------------------------------------------- server → klient
+    authOk:
+      name: auth_ok
+      title: Přihlášeno
+      payload:
+        type: object
+        required: [type, clientId]
+        properties:
+          type: { const: auth_ok }
+          clientId: { type: string, format: uuid }
+
+    recommendations:
+      name: recommendations
+      title: Doporučená parkoviště
+      payload:
+        type: object
+        required: [type, items, recommendedLotId, changedFrom, stale, dataAgeSeconds]
+        properties:
+          type: { const: recommendations }
+          items:
+            type: array
+            maxItems: 5
+            description: items[0] je vždy doporučené parkoviště, zbytek podle skóre (při stale podle vzdálenosti k cíli).
+            items: { $ref: '#/components/schemas/Recommendation' }
+          recommendedLotId: { type: [string, 'null'] }
+          changedFrom:
+            type: [string, 'null']
+            description: Předchozí doporučené parkoviště, pokud se doporučení změnilo; jinak null.
+          stale:
+            type: boolean
+            description: true = ParkData nedostupné, data z cache, bez předpovědí.
+          dataAgeSeconds:
+            type: integer
+            description: Stáří dat v sekundách při stale (jinak 0).
+      examples:
+        - payload:
+            type: recommendations
+            recommendedLotId: slovansky-dum
+            changedFrom: null
+            stale: false
+            dataAgeSeconds: 0
+            items:
+              - lotId: slovansky-dum
+                name: Slovanský dům
+                lat: 50.0857
+                lon: 14.426
+                capacity: 150
+                freeSpotsNow: 35
+                predictedFree: 33
+                probabilityFree: 0.97
+                lowConfidence: false
+                driveDistanceM: 1649
+                walkDistanceM: 227
+                driveMin: 4
+                walkMin: 3
+                arrivalAt: '2026-12-01T08:14:00.000Z'
+                score: 0.912
+
+    lotUpdate:
+      name: lot_update
+      title: Změna obsazenosti
+      payload:
+        type: object
+        required: [type, lot]
+        properties:
+          type: { const: lot_update }
+          lot:
+            type: object
+            required: [id, name, occupied, capacity, freeSpots]
+            properties:
+              id: { type: string }
+              name: { type: string }
+              occupied: { type: integer, minimum: 0 }
+              capacity: { type: integer, minimum: 0 }
+              freeSpots: { type: integer, minimum: 0 }
+
+    stateChanged:
+      name: state_changed
+      title: Přechod stavu relace
+      payload:
+        type: object
+        required: [type, from, to]
+        properties:
+          type: { const: state_changed }
+          from:
+            oneOf:
+              - $ref: '#/components/schemas/SessionState'
+              - type: 'null'
+            description: null u prvního subscribe (relace vzniká).
+          to: { $ref: '#/components/schemas/SessionState' }
+          reason:
+            type: [string, 'null']
+            enum: [LOT_FULL, null]
+            description: LOT_FULL = zvolené parkoviště se zaplnilo; náhradu nese následující recommendations.
+          lotId: { type: [string, 'null'] }
+      examples:
+        - payload: { type: state_changed, from: NAVIGATING, to: SEARCHING, reason: LOT_FULL, lotId: slovansky-dum }
+
+    warning:
+      name: warning
+      title: Stav partnera ParkData
+      payload:
+        type: object
+        required: [type, code, message]
+        properties:
+          type: { const: warning }
+          code: { type: string, enum: [PARTNER_UNAVAILABLE, PARTNER_RECOVERED] }
+          message: { type: string }
+
+    error:
+      name: error
+      title: Chyba
+      payload:
+        type: object
+        required: [type, code, message, details]
+        properties:
+          type: { const: error }
+          code:
+            type: string
+            enum: [UNAUTHORIZED, INVALID_JSON, UNKNOWN_TYPE, VALIDATION_ERROR, NOT_SUBSCRIBED, INVALID_STATE, LOT_NOT_FOUND, INTERNAL_ERROR]
+          message: { type: string, description: Srozumitelný popis pro člověka. }
+          details:
+            description: VALIDATION_ERROR → pole {path, message}; INVALID_STATE → {state, action}; LOT_NOT_FOUND → {lotId}.
+      examples:
+        - payload: { type: error, code: INVALID_STATE, message: 'Akce "parked" není ve stavu SEARCHING povolená.', details: { state: SEARCHING, action: parked } }
+
+    pong:
+      name: pong
+      title: Odpověď na heartbeat
+      payload:
+        type: object
+        required: [type, ts]
+        properties:
+          type: { const: pong }
+          ts: { type: string, format: date-time }
+
+  schemas:
+    LatLon:
+      type: object
+      required: [lat, lon]
+      properties:
+        lat: { type: number, minimum: -90, maximum: 90 }
+        lon: { type: number, minimum: -180, maximum: 180 }
+
+    SessionState:
+      type: string
+      enum: [SEARCHING, NAVIGATING, PARKED, CANCELLED]
+      description: V UI česky – HLEDÁ, NAVIGUJE, ZAPARKOVÁNO, ZRUŠENO.
+
+    Recommendation:
+      type: object
+      required: [lotId, name, lat, lon, capacity, freeSpotsNow, predictedFree, probabilityFree, lowConfidence, driveDistanceM, walkDistanceM, driveMin, walkMin, arrivalAt, score]
+      properties:
+        lotId: { type: string }
+        name: { type: string }
+        lat: { type: number }
+        lon: { type: number }
+        capacity: { type: integer }
+        freeSpotsNow: { type: integer, description: Volná místa teď. }
+        predictedFree: { type: integer, description: Předpověď volných míst v čase příjezdu (při stale = freeSpotsNow). }
+        probabilityFree: { type: number, minimum: 0, maximum: 1, description: Pravděpodobnost volného místa při příjezdu (při stale jen 0/1). }
+        lowConfidence: { type: boolean }
+        driveDistanceM: { type: integer }
+        walkDistanceM: { type: integer }
+        driveMin: { type: number }
+        walkMin: { type: number }
+        arrivalAt: { type: string, format: date-time }
+        score: { type: number, minimum: 0, maximum: 1 }
