@@ -3,10 +3,10 @@
   "version": "1.0.0",
   "description": "Kam zaparkovat – WebSocket backend (B1)",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
-    "start": "node dist/src/index.js",
+    "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
+    "start": "node --env-file-if-exists=.env dist/src/index.js",
     "build": "tsc",
-    "mock:parkdata": "tsx mock/run.ts",
+    "mock:parkdata": "tsx --env-file-if-exists=.env mock/run.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

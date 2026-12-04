@@ -1,9 +1,10 @@
-// Výpočet doporučení pro jednu relaci: načte parkoviště, předpovědi na čas příjezdu, spočítá skóre,
-// seřadí a použije hysterezi. Když A neběží, vrací data z cache se stale=true a řadí jen podle vzdálenosti.
+// Výpočet doporučení pro jednu relaci: vezme parkoviště v okolí cíle z LotStore (drží ho aktuální LotSync),
+// zeptá se A na předpověď na čas příjezdu, spočítá skóre, seřadí a použije hysterezi.
+// Když A neběží, vrací poslední známá data se stale=true a řadí jen podle vzdálenosti.
 
 import type { Config } from '../config.js';
 import type { Lot, Recommendation } from '../domain/types.js';
-import { ParkDataUnavailableError, type ParkDataApi } from '../clients/parkdata.js';
+import { ParkDataBusyError, ParkDataUnavailableError, type ParkDataApi } from '../clients/parkdata.js';
 import { haversineM, travelMinutes } from './geo.js';
 import type { LotStore } from './lotStore.js';
 import { pickWithHysteresis, score } from './scoring.js';
@@ -32,23 +33,25 @@ export class Recommender {
 
   async recommend(session: Session): Promise<RecommendationResult> {
     const { radiusM, maxResults } = this.cfg.search;
-    let lots: Lot[];
-    let stale = false;
-    try {
-      lots = await this.api.getLotsNear(session.destination, radiusM);
-      this.store.upsertMany(lots);
-    } catch (err) {
-      if (!(err instanceof ParkDataUnavailableError)) throw err;
-      lots = this.store.near(session.destination, radiusM);
-      stale = true;
+    let lots = this.store.near(session.destination, radiusM);
+    if (lots.length === 0 && this.api.available) {
+      // Store je prázdný (např. hned po startu) – zkusíme se A zeptat přímo.
+      try {
+        this.store.upsertMany(await this.api.getLots({ center: session.destination, radiusM }));
+        lots = this.store.near(session.destination, radiusM);
+      } catch (err) {
+        if (!(err instanceof ParkDataUnavailableError || err instanceof ParkDataBusyError)) throw err;
+      }
     }
+    const stale = !this.api.available;
 
     let items = await Promise.all(lots.map((lot) => this.evaluate(session, lot, stale)));
     if (stale) {
       // Náhradní režim: bez předpovědí řadíme jen podle vzdálenosti k cíli.
       items = items.filter((i) => i.freeSpotsNow > 0).sort((a, b) => a.walkDistanceM - b.walkDistanceM);
     } else {
-      items = items.filter((i) => i.probabilityFree > 0).sort((a, b) => b.score - a.score);
+      // Plné parkoviště nedoporučujeme, i kdyby předpověď slibovala uvolnění.
+      items = items.filter((i) => i.freeSpotsNow > 0 && i.probabilityFree > 0).sort((a, b) => b.score - a.score);
     }
     const previous = session.recommendedLotId;
     const pick = stale ? items[0] ?? null : pickWithHysteresis(items, previous, this.cfg.scoring.hysteresis);
@@ -87,8 +90,8 @@ export class Recommender {
         probabilityFree = f.probabilityFree;
         lowConfidence = Boolean(f.lowConfidence);
       } catch (err) {
-        if (!(err instanceof ParkDataUnavailableError)) throw err;
-        // Předpověď se nepovedla – použijeme aktuální stav, ale s nízkou důvěrou.
+        if (!(err instanceof ParkDataUnavailableError || err instanceof ParkDataBusyError)) throw err;
+        // Předpověď se nepovedla (výpadek / limit) – použijeme aktuální stav, ale s nízkou důvěrou.
       }
     }
 

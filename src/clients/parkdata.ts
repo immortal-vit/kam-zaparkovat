@@ -1,34 +1,61 @@
 // Klient na REST API ParkData (projekt A). Jediné místo, které ví, jak A vypadá zvenku.
+// Formát odpovědí odpovídá openapi.yaml v repu parkdata (větev a2-api).
 
+import { EventEmitter } from 'node:events';
 import type { Forecast, LatLon, Lot } from '../domain/types.js';
 
+/** A neodpovídá (síť, timeout, 5xx) – přepínáme do náhradního režimu. */
 export class ParkDataUnavailableError extends Error {
   constructor(message: string, public readonly cause?: unknown) {
     super(message);
   }
 }
 
+/** A běží, ale teď nás nepustí (429 Retry-After nebo vlastní limit požadavků). Není to výpadek. */
+export class ParkDataBusyError extends Error {}
+
+/** Chyba 4xx z A – A běží, ale požadavek je špatně (např. LOT_NOT_FOUND, CAPACITY_EXCEEDED). */
+export class ParkDataRequestError extends Error {
+  constructor(public readonly status: number, public readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+type Logger = { info: (o: unknown, m?: string) => void; warn: (o: unknown, m?: string) => void; debug: (o: unknown, m?: string) => void };
+
 export interface ParkDataOptions {
   url: string;
   apiKey: string;
   timeoutMs: number;
   forecastCacheMs: number;
-  log?: { warn: (obj: unknown, msg?: string) => void; debug: (obj: unknown, msg?: string) => void };
+  maxRequestsPerMin: number;
+  log?: Logger;
 }
 
-export interface ArrivalEvent {
+export interface ParkDataEvent {
   eventId: string;
   type: 'arrival' | 'departure';
   timestamp: string;
   source: 'kam-zaparkovat';
 }
 
+export interface WebhookSubscription {
+  id: string;
+  url: string;
+  status: string;
+}
+
 /** Rozhraní, aby šel klient v testech nahradit fakem. */
-export interface ParkDataApi {
-  getLotsNear(center: LatLon, radiusM: number): Promise<Lot[]>;
+export interface ParkDataApi extends EventEmitter<{ availability: [available: boolean] }> {
+  /** Odpověděl A na poslední požadavek? (false = výpadek) */
+  readonly available: boolean;
+  getLots(near?: { center: LatLon; radiusM: number }): Promise<Lot[]>;
   getForecast(lotId: string, at: Date): Promise<Forecast>;
-  postEvent(lotId: string, event: ArrivalEvent): Promise<void>;
+  postEvent(lotId: string, event: ParkDataEvent): Promise<void>;
+  registerWebhook(url: string): Promise<WebhookSubscription>;
   health(): Promise<boolean>;
+  /** Zahodí uložené předpovědi parkoviště (změnila se obsazenost, ze které A počítá). */
+  invalidateForecasts(lotId: string): void;
 }
 
 /** Zaokrouhlí čas na celou minutu dolů a vrátí ISO 8601 v UTC se Z. */
@@ -38,25 +65,32 @@ export function toIsoMinute(d: Date): string {
   return r.toISOString().replace('.000Z', 'Z');
 }
 
-export class ParkDataClient implements ParkDataApi {
+export class ParkDataClient extends EventEmitter<{ availability: [available: boolean] }> implements ParkDataApi {
   private forecastCache = new Map<string, { value: Forecast; expires: number }>();
   /** Do kdy nevolat A kvůli 429 Retry-After (ms epoch). */
   private blockedUntil = 0;
+  /** Časy požadavků za poslední minutu (vlastní limit, ať nenarazíme na 429). */
+  private recent: number[] = [];
+  private _available = true;
 
-  constructor(private readonly opts: ParkDataOptions) {}
+  constructor(private readonly opts: ParkDataOptions) {
+    super();
+  }
 
-  async getLotsNear(center: LatLon, radiusM: number): Promise<Lot[]> {
-    const qs = new URLSearchParams({
-      near: `${center.lat},${center.lon}`,
-      radius: String(Math.round(radiusM)),
-      sort: 'distance',
-      page: '1',
-      pageSize: '50',
-    });
-    const body = await this.request<unknown>('GET', `/api/v1/lots?${qs}`);
-    const items = Array.isArray(body) ? body : (body as { items?: unknown[] })?.items;
-    if (!Array.isArray(items)) throw new ParkDataUnavailableError('Neočekávaný formát odpovědi GET /lots');
-    return items.map(normalizeLot);
+  get available(): boolean {
+    return this._available;
+  }
+
+  async getLots(near?: { center: LatLon; radiusM: number }): Promise<Lot[]> {
+    const qs = new URLSearchParams({ page: '1', pageSize: '100' });
+    if (near) {
+      qs.set('near', `${near.center.lat},${near.center.lon}`);
+      qs.set('radius', String(Math.min(20_000, Math.max(1, Math.round(near.radiusM)))));
+      qs.set('sort', 'distance');
+    }
+    const body = await this.request<{ items?: unknown[] }>('GET', `/api/v1/lots?${qs}`);
+    if (!Array.isArray(body?.items)) throw new ParkDataUnavailableError('Neočekávaný formát odpovědi GET /lots');
+    return body.items.map(normalizeLot);
   }
 
   async getForecast(lotId: string, at: Date): Promise<Forecast> {
@@ -75,10 +109,19 @@ export class ParkDataClient implements ParkDataApi {
     return value;
   }
 
-  async postEvent(lotId: string, event: ArrivalEvent): Promise<void> {
+  invalidateForecasts(lotId: string): void {
+    for (const k of this.forecastCache.keys()) if (k.startsWith(`${lotId}|`)) this.forecastCache.delete(k);
+  }
+
+  async postEvent(lotId: string, event: ParkDataEvent): Promise<void> {
     await this.request('POST', `/api/v1/lots/${encodeURIComponent(lotId)}/events`, event);
   }
 
+  async registerWebhook(url: string): Promise<WebhookSubscription> {
+    return this.request<WebhookSubscription>('POST', '/api/v1/webhooks', { url });
+  }
+
+  /** GET /health – A ho nepočítá do limitu, takže ho můžeme volat často. */
   async health(): Promise<boolean> {
     try {
       const body = await this.request<{ status?: string }>('GET', '/health', undefined, false);
@@ -88,14 +131,32 @@ export class ParkDataClient implements ParkDataApi {
     }
   }
 
+  private setAvailable(v: boolean) {
+    if (v === this._available) return;
+    this._available = v;
+    this.opts.log?.[v ? 'info' : 'warn']({ available: v }, v ? 'ParkData je zase dostupné' : 'ParkData je nedostupné');
+    this.emit('availability', v);
+  }
+
   private pruneCache() {
     const now = Date.now();
     for (const [k, v] of this.forecastCache) if (v.expires <= now) this.forecastCache.delete(k);
   }
 
-  private async request<T>(method: string, path: string, body?: unknown, respectBlock = true): Promise<T> {
-    if (respectBlock && Date.now() < this.blockedUntil) {
-      throw new ParkDataUnavailableError('ParkData omezuje požadavky (429), čekám na Retry-After');
+  /** Vlastní limit požadavků na /api/v1, ať nepřekročíme limit A. */
+  private takeBudget(): void {
+    const now = Date.now();
+    this.recent = this.recent.filter((t) => now - t < 60_000);
+    if (this.recent.length >= this.opts.maxRequestsPerMin) {
+      throw new ParkDataBusyError('Vlastní limit požadavků na ParkData vyčerpán, zkusím později');
+    }
+    this.recent.push(now);
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown, limited = true): Promise<T> {
+    if (limited) {
+      if (Date.now() < this.blockedUntil) throw new ParkDataBusyError('ParkData omezuje požadavky (429), čekám na Retry-After');
+      this.takeBudget();
     }
     const started = Date.now();
     let res: Response;
@@ -111,19 +172,31 @@ export class ParkDataClient implements ParkDataApi {
         signal: AbortSignal.timeout(this.opts.timeoutMs),
       });
     } catch (err) {
-      this.opts.log?.warn({ method, path, err: String(err) }, 'ParkData nedostupné');
+      this.opts.log?.debug({ method, path, err: String(err) }, 'ParkData neodpovídá');
+      this.setAvailable(false);
       throw new ParkDataUnavailableError(`ParkData nedostupné: ${String(err)}`, err);
     }
     this.opts.log?.debug({ method, path, status: res.status, ms: Date.now() - started }, 'ParkData volání');
 
+    if (res.status >= 500) {
+      this.setAvailable(false);
+      throw new ParkDataUnavailableError(`ParkData vrátilo ${res.status}`);
+    }
+    this.setAvailable(true);
+
     if (res.status === 429) {
       const retryAfterS = Number(res.headers.get('retry-after') ?? '5');
       this.blockedUntil = Date.now() + (Number.isFinite(retryAfterS) ? retryAfterS : 5) * 1000;
-      throw new ParkDataUnavailableError(`ParkData 429, Retry-After ${retryAfterS} s`);
+      this.opts.log?.warn({ path, retryAfterS }, 'ParkData 429, čekám');
+      throw new ParkDataBusyError(`ParkData 429, Retry-After ${retryAfterS} s`);
     }
-    if (res.status >= 500) throw new ParkDataUnavailableError(`ParkData vrátilo ${res.status}`);
     const text = await res.text();
-    const json = text ? JSON.parse(text) : undefined;
+    let json: any;
+    try {
+      json = text ? JSON.parse(text) : undefined;
+    } catch {
+      json = undefined;
+    }
     if (!res.ok) {
       const code = json?.error?.code ?? `HTTP_${res.status}`;
       throw new ParkDataRequestError(res.status, code, json?.error?.message ?? text);
@@ -132,16 +205,9 @@ export class ParkDataClient implements ParkDataApi {
   }
 }
 
-/** Chyba 4xx z A – A běží, ale požadavek je špatně (např. LOT_NOT_FOUND). */
-export class ParkDataRequestError extends Error {
-  constructor(public readonly status: number, public readonly code: string, message: string) {
-    super(message);
-  }
-}
-
 function normalizeLot(raw: any): Lot {
   const capacity = Number(raw.capacity);
-  const occupied = Number(raw.occupied ?? raw.occupancy ?? 0);
+  const occupied = Number(raw.occupied ?? 0);
   return {
     id: String(raw.id),
     name: String(raw.name ?? raw.id),
@@ -150,8 +216,7 @@ function normalizeLot(raw: any): Lot {
     capacity,
     occupied,
     freeSpots: Number(raw.freeSpots ?? capacity - occupied),
-    address: raw.address,
-    updatedAt: raw.updatedAt ?? raw.timestamp,
+    address: raw.address ?? undefined,
   };
 }
 
@@ -159,8 +224,9 @@ function normalizeForecast(lotId: string, at: string, raw: any): Forecast {
   return {
     lotId,
     at: raw.at ?? at,
-    predictedFree: Number(raw.predictedFree ?? raw.freeSpots ?? 0),
-    probabilityFree: Number(raw.probabilityFree ?? raw.probability ?? 0),
+    predictedFree: Number(raw.predictedFree ?? 0),
+    // A posílá freeProbability (openapi.yaml)
+    probabilityFree: Number(raw.freeProbability ?? raw.probabilityFree ?? 0),
     lowConfidence: Boolean(raw.lowConfidence),
   };
 }

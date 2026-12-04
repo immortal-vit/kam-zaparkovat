@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { ParkDataUnavailableError, type ParkDataApi } from '../src/clients/parkdata.js';
@@ -14,10 +15,15 @@ const lot = (id: string, lat: number, lon: number, free: number, capacity = 100)
   id, name: id, lat, lon, capacity, occupied: capacity - free, freeSpots: free,
 });
 
-class FakeApi implements ParkDataApi {
+class FakeApi extends EventEmitter<{ availability: [boolean] }> implements ParkDataApi {
   down = false;
-  constructor(public lots: Lot[], public prob: Record<string, number>) {}
-  async getLotsNear() {
+  constructor(public lots: Lot[], public prob: Record<string, number>) {
+    super();
+  }
+  get available() {
+    return !this.down;
+  }
+  async getLots() {
     if (this.down) throw new ParkDataUnavailableError('down');
     return this.lots;
   }
@@ -26,7 +32,13 @@ class FakeApi implements ParkDataApi {
     return { lotId, at: at.toISOString(), predictedFree: 10, probabilityFree: this.prob[lotId] ?? 0.5 };
   }
   async postEvent() {}
-  async health() { return !this.down; }
+  invalidateForecasts() {}
+  async registerWebhook(url: string) {
+    return { id: 'sub-1', url, status: 'active' };
+  }
+  async health() {
+    return !this.down;
+  }
 }
 
 describe('Recommender', () => {
@@ -41,6 +53,13 @@ describe('Recommender', () => {
     expect(res.recommendedLotId).toBe('near');
     expect(res.items.map((i) => i.lotId)).toEqual(['near', 'far']);
     expect(res.items[0].arrivalAt).toMatch(/Z$/);
+  });
+
+  it('teď plné parkoviště nedoporučí, i když předpověď slibuje volno', async () => {
+    const full = lot('full', 50.0874, 14.4276, 0);
+    const api = new FakeApi([full, far], { full: 0.99, far: 0.5 });
+    const res = await new Recommender(api, new LotStore(), cfg).recommend(new Session('s', START, DEST));
+    expect(res.items.map((i) => i.lotId)).toEqual(['far']);
   });
 
   it('parkoviště s nulovou pravděpodobností vyřadí', async () => {
@@ -69,6 +88,18 @@ describe('Recommender', () => {
     const res = await rec.recommend(s);
     expect(res.recommendedLotId).toBe('far');
     expect(res.changedFrom).toBe('near');
+  });
+
+  it('bere data ze store (aktualizovaného webhooky), A se na parkoviště znovu neptá', async () => {
+    const api = new FakeApi([near, far], { near: 0.9, far: 0.9 });
+    const store = new LotStore();
+    const rec = new Recommender(api, store, cfg);
+    const s = new Session('s', START, DEST);
+    await rec.recommend(s);
+    api.lots = []; // kdyby se ptal A, nic by nenašel
+    store.applyUpdate({ lotId: 'near', occupied: 99, capacity: 100, freeSpots: 1, timestamp: new Date().toISOString() });
+    const res = await rec.recommend(s);
+    expect(res.items.find((i) => i.lotId === 'near')?.freeSpotsNow).toBe(1);
   });
 
   it('A neběží: vrátí data z cache se stale a řadí podle vzdálenosti', async () => {

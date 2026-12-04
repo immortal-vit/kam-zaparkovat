@@ -9,6 +9,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import type { Config } from '../config.js';
 import type { Lot } from '../domain/types.js';
 import type { ParkDataApi } from '../clients/parkdata.js';
+import type { Outbox } from '../services/outbox.js';
 import { haversineM } from '../services/geo.js';
 import type { LotStore } from '../services/lotStore.js';
 import type { Recommender } from '../services/recommender.js';
@@ -28,21 +29,27 @@ interface Client {
 }
 
 const POSITION_RECOMPUTE_MIN_MS = 3_000;
+/** Po změně parkoviště počkat chvíli, ať se víc změn naráz sloučí do jednoho přepočtu. */
+const LOT_CHANGE_DEBOUNCE_MS = 500;
 
 export class WsGateway {
   private wss = new WebSocketServer({ noServer: true });
   private clients = new Set<Client>();
   private heartbeatTimer?: NodeJS.Timeout;
-  private pollTimer?: NodeJS.Timeout;
+  private recomputeTimer?: NodeJS.Timeout;
+  private debounced = new Map<Client, NodeJS.Timeout>();
 
   constructor(
     private readonly cfg: Config,
     private readonly recommender: Recommender,
     private readonly store: LotStore,
     private readonly api: ParkDataApi,
+    private readonly outbox: Outbox,
     private readonly log: FastifyBaseLogger,
   ) {
     this.store.on('changed', (lot) => this.onLotChanged(lot));
+    // Výpadek / obnovení A: přepočítat všem hned, ať dostanou warning a stale data bez čekání.
+    this.api.on('availability', () => void this.refreshAll());
   }
 
   attach(server: Server): void {
@@ -55,12 +62,13 @@ export class WsGateway {
       this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws, url.searchParams.get('token')));
     });
     this.heartbeatTimer = setInterval(() => this.checkHeartbeats(), this.cfg.ws.heartbeatCheckMs);
-    this.pollTimer = setInterval(() => void this.refreshAll(), this.cfg.parkdata.pollIntervalMs);
+    this.recomputeTimer = setInterval(() => void this.refreshAll(), this.cfg.recomputeIntervalMs);
   }
 
   close(): void {
     clearInterval(this.heartbeatTimer);
-    clearInterval(this.pollTimer);
+    clearInterval(this.recomputeTimer);
+    for (const t of this.debounced.values()) clearTimeout(t);
     for (const c of this.clients) c.ws.terminate();
     this.wss.close();
   }
@@ -117,6 +125,8 @@ export class WsGateway {
   private cleanup(client: Client, reason: string): void {
     if (!this.clients.delete(client)) return;
     clearTimeout(client.authTimer);
+    clearTimeout(this.debounced.get(client));
+    this.debounced.delete(client);
     this.log.info({ client: client.id, reason, state: client.session?.state }, 'WS relace ukončena');
   }
 
@@ -180,6 +190,8 @@ export class WsGateway {
         throw new InvalidTransitionError(s.state, 'restart');
       } else {
         if (s.state === 'PARKED' || s.state === 'CANCELLED') {
+          // Řidič zaparkoval a teď vyráží jinam = odjezd z parkoviště.
+          if (s.state === 'PARKED' && s.chosenLotId) this.reportEvent(client, s.chosenLotId, 'departure');
           this.emitTransition(client, s.apply('restart'));
           s.chosenLotId = null;
           s.recommendedLotId = null;
@@ -218,7 +230,7 @@ export class WsGateway {
       case 'parked': {
         const t = s.apply('parked');
         this.emitTransition(client, t, { lotId: s.chosenLotId });
-        if (s.chosenLotId) void this.reportArrival(client, s.chosenLotId);
+        if (s.chosenLotId) this.reportEvent(client, s.chosenLotId, 'arrival');
         return;
       }
       case 'cancel': {
@@ -288,27 +300,31 @@ export class WsGateway {
       if (s.state === 'NAVIGATING' && s.chosenLotId === lot.id && lot.freeSpots <= 0) {
         const t = s.apply('lot_full', 'LOT_FULL');
         s.chosenLotId = null;
-        s.recommendedLotId = null;
+        // recommendedLotId necháváme – plné parkoviště ze seznamu vypadne a nové doporučení
+        // pak přijde s changedFrom = toto parkoviště.
         this.emitTransition(c, t, { lotId: lot.id });
-        void this.recompute(c, true);
+        this.recompute(c, true).catch((err) => this.log.error({ err }, 'Přepočet doporučení selhal'));
+      } else if (haversineM(s.destination, lot) <= this.cfg.search.radiusM) {
+        this.scheduleRecompute(c);
       }
     }
   }
 
-  private async reportArrival(client: Client, lotId: string): Promise<void> {
-    // TODO (do 4. 12.): při selhání uložit a opakovat se stejným eventId.
-    const eventId = `b-${randomUUID()}`;
-    try {
-      await this.api.postEvent(lotId, {
-        eventId,
-        type: 'arrival',
-        timestamp: new Date().toISOString(),
-        source: 'kam-zaparkovat',
-      });
-      this.log.info({ client: client.id, lotId, eventId }, 'Příjezd nahlášen do ParkData');
-    } catch (err) {
-      this.log.warn({ client: client.id, lotId, eventId, err: String(err) }, 'Příjezd se nepodařilo nahlásit');
-    }
+  /** Příjezd / odjezd uživatele do ParkData přes frontu s opakováním. */
+  private reportEvent(client: Client, lotId: string, type: 'arrival' | 'departure'): void {
+    const eventId = this.outbox.enqueue(lotId, type);
+    this.log.info({ client: client.id, lotId, type, eventId }, 'Událost zařazena k odeslání do ParkData');
+  }
+
+  private scheduleRecompute(client: Client): void {
+    if (this.debounced.has(client)) return;
+    this.debounced.set(
+      client,
+      setTimeout(() => {
+        this.debounced.delete(client);
+        this.recompute(client).catch((err) => this.log.error({ err }, 'Přepočet doporučení selhal'));
+      }, LOT_CHANGE_DEBOUNCE_MS),
+    );
   }
 
   // ---------- odesílání ----------
