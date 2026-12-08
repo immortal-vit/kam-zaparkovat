@@ -1,6 +1,9 @@
+
 # Kam zaparkovat
 
 Doporučuje řidiči v reálném čase, kde zaparkovat poblíž cíle. Spojení s klientem běží přes WebSocket a data o parkovištích a předpovědi obsazenosti se berou z ParkData (projekt A, REST).
+
+Kontrakt s druhou aplikací: [docs/kontrakt.md](docs/kontrakt.md)
 
 ## Spuštění
 
