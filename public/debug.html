@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<title>Kam zaparkovat – ladicí klient</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 1rem; max-width: 960px; }
+  button { margin: 2px; }
+  #log { height: 420px; overflow: auto; background: #111; color: #ddd; padding: .5rem; font: 12px ui-monospace, monospace; white-space: pre-wrap; }
+  .out { color: #8cf; } .in { color: #cfc; } .err { color: #f88; }
+  input { width: 6rem; }
+</style>
+</head>
+<body>
+<!-- Ladicí stránka B1 (posílá a vypisuje syrové zprávy). Frontend s mapou je index.html. -->
+<h1>Kam zaparkovat – testovací klient</h1>
+<p>
+  Token <input id="token" value="dev-token">
+  <button onclick="connect()">Připojit</button>
+  <button onclick="ws && ws.close()">Odpojit</button>
+  <span id="status">odpojeno</span>
+</p>
+<p>
+  Poloha <input id="plat" value="50.075"> <input id="plon" value="14.41">
+  Cíl <input id="dlat" value="50.0875"> <input id="dlon" value="14.4275">
+</p>
+<p>
+  <button onclick="send({type:'subscribe', position: pos(), destination: dest()})">subscribe</button>
+  <button onclick="send({type:'position_update', position: pos()})">position_update</button>
+  <button onclick="send({type:'choose', lotId: prompt('lotId', lastRec || '')})">choose</button>
+  <button onclick="send({type:'parked'})">parked</button>
+  <button onclick="send({type:'cancel'})">cancel</button>
+  <button onclick="send({type:'ping'})">ping</button>
+</p>
+<div id="log"></div>
+<script>
+  let ws, pingTimer, lastRec = null;
+  const $ = (id) => document.getElementById(id);
+  const pos = () => ({ lat: +$('plat').value, lon: +$('plon').value });
+  const dest = () => ({ lat: +$('dlat').value, lon: +$('dlon').value });
+  function log(cls, obj) {
+    const d = document.createElement('div');
+    d.className = cls;
+    d.textContent = (cls === 'out' ? '→ ' : '← ') + JSON.stringify(obj);
+    $('log').prepend(d);
+  }
+  function connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent($('token').value)}`);
+    ws.onopen = () => { $('status').textContent = 'připojeno'; pingTimer = setInterval(() => send({ type: 'ping' }, true), 15000); };
+    ws.onclose = (e) => { $('status').textContent = `odpojeno (${e.code})`; clearInterval(pingTimer); };
+    ws.onmessage = (e) => {
+      const m = JSON.parse(e.data);
+      if (m.type === 'recommendations') lastRec = m.recommendedLotId;
+      if (m.type !== 'pong') log(m.type === 'error' || m.type === 'warning' ? 'err' : 'in', m);
+    };
+  }
+  function send(m, quiet) {
+    if (!ws || ws.readyState !== 1) return alert('Nejsi připojen');
+    ws.send(JSON.stringify(m));
+    if (!quiet) log('out', m);
+  }
+</script>
+</body>
+</html>

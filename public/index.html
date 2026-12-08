@@ -1,65 +1,129 @@
 <!doctype html>
 <html lang="cs">
 <head>
-<meta charset="utf-8">
-<title>Kam zaparkovat – testovací klient</title>
-<style>
-  body { font: 14px system-ui, sans-serif; margin: 1rem; max-width: 960px; }
-  button { margin: 2px; }
-  #log { height: 420px; overflow: auto; background: #111; color: #ddd; padding: .5rem; font: 12px ui-monospace, monospace; white-space: pre-wrap; }
-  .out { color: #8cf; } .in { color: #cfc; } .err { color: #f88; }
-  input { width: 6rem; }
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1f5fd6">
+  <title>Kam zaparkovat</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
-<!-- Dočasná ladicí stránka pro B1. B2 ji nahradí frontendem s mapou. -->
-<h1>Kam zaparkovat – testovací klient</h1>
-<p>
-  Token <input id="token" value="dev-token">
-  <button onclick="connect()">Připojit</button>
-  <button onclick="ws && ws.close()">Odpojit</button>
-  <span id="status">odpojeno</span>
-</p>
-<p>
-  Poloha <input id="plat" value="50.075"> <input id="plon" value="14.41">
-  Cíl <input id="dlat" value="50.0875"> <input id="dlon" value="14.4275">
-</p>
-<p>
-  <button onclick="send({type:'subscribe', position: pos(), destination: dest()})">subscribe</button>
-  <button onclick="send({type:'position_update', position: pos()})">position_update</button>
-  <button onclick="send({type:'choose', lotId: prompt('lotId', lastRec || '')})">choose</button>
-  <button onclick="send({type:'parked'})">parked</button>
-  <button onclick="send({type:'cancel'})">cancel</button>
-  <button onclick="send({type:'ping'})">ping</button>
-</p>
-<div id="log"></div>
-<script>
-  let ws, pingTimer, lastRec = null;
-  const $ = (id) => document.getElementById(id);
-  const pos = () => ({ lat: +$('plat').value, lon: +$('plon').value });
-  const dest = () => ({ lat: +$('dlat').value, lon: +$('dlon').value });
-  function log(cls, obj) {
-    const d = document.createElement('div');
-    d.className = cls;
-    d.textContent = (cls === 'out' ? '→ ' : '← ') + JSON.stringify(obj);
-    $('log').prepend(d);
-  }
-  function connect() {
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent($('token').value)}`);
-    ws.onopen = () => { $('status').textContent = 'připojeno'; pingTimer = setInterval(() => send({ type: 'ping' }, true), 15000); };
-    ws.onclose = (e) => { $('status').textContent = `odpojeno (${e.code})`; clearInterval(pingTimer); };
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.type === 'recommendations') lastRec = m.recommendedLotId;
-      if (m.type !== 'pong') log(m.type === 'error' || m.type === 'warning' ? 'err' : 'in', m);
-    };
-  }
-  function send(m, quiet) {
-    if (!ws || ws.readyState !== 1) return alert('Nejsi připojen');
-    ws.send(JSON.stringify(m));
-    if (!quiet) log('out', m);
-  }
-</script>
+  <!-- Ikony (použití: <svg class="ic"><use href="#i-pin"/></svg>) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></symbol>
+    <symbol id="i-gps" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.5"/><circle cx="12" cy="12" r="8"/><path d="M12 1v3M12 20v3M1 12h3M20 12h3"/></symbol>
+    <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+    <symbol id="i-car" viewBox="0 0 24 24"><path d="M5 16V11l2-5h10l2 5v5"/><path d="M3 16h18v3H3z"/><circle cx="7.5" cy="13" r=".5"/><circle cx="16.5" cy="13" r=".5"/></symbol>
+    <symbol id="i-walk" viewBox="0 0 24 24"><circle cx="13" cy="4" r="2"/><path d="M10 22l2-7 3 3v4M7 12l3-4 4 1 2 4M12 15l-2-7"/></symbol>
+    <symbol id="i-p" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M10 17V7h3.5a3 3 0 0 1 0 6H10"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-nav" viewBox="0 0 24 24"><path d="M3 11l18-8-8 18-2-8z"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></symbol>
+  </svg>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">P</span>
+      <h1>Kam zaparkovat</h1>
+    </div>
+    <span id="conn-status" class="conn" data-status="connecting" role="status" aria-live="polite">
+      <span class="conn-dot" aria-hidden="true"></span>
+      <span class="conn-text">Připojuji…</span>
+    </span>
+  </header>
+
+  <div id="banners" class="banners" aria-live="polite"></div>
+
+  <main class="layout">
+    <section class="map-wrap" aria-label="Mapa">
+      <div id="map"></div>
+
+      <div class="map-fabs">
+        <button type="button" class="fab" id="fab-locate" title="Moje poloha (GPS)" aria-label="Nastavit moji polohu podle GPS">
+          <svg class="ic"><use href="#i-gps"/></svg>
+        </button>
+        <button type="button" class="fab" id="fab-fit" title="Zobrazit vše" aria-label="Zobrazit celou trasu a parkoviště">
+          <svg class="ic"><use href="#i-fit"/></svg>
+        </button>
+      </div>
+
+      <div id="pick-hint" class="pick-hint" hidden>
+        <span id="pick-hint-text">Klikni do mapy</span>
+        <button type="button" id="pick-cancel" class="pick-cancel">Zrušit</button>
+      </div>
+    </section>
+
+    <aside id="sheet" class="sheet" data-snap="peek" aria-label="Plánování a doporučená parkoviště">
+      <button type="button" id="sheet-handle" class="sheet-handle" aria-label="Rozbalit seznam parkovišť" aria-expanded="false">
+        <span aria-hidden="true"></span>
+      </button>
+
+      <div id="sheet-body" class="sheet-body">
+        <form id="trip" class="trip" autocomplete="off" onsubmit="return false">
+          <div class="trip-row" data-field="position">
+            <span class="trip-dot me" aria-hidden="true"></span>
+            <div class="place">
+              <label for="in-position" class="sr-only">Odkud jedeš</label>
+              <input id="in-position" class="place-input" type="text" inputmode="search" enterkeyhint="search"
+                     placeholder="Odkud jedeš?" role="combobox" aria-autocomplete="list"
+                     aria-expanded="false" aria-controls="sug-position">
+              <ul id="sug-position" class="suggestions" role="listbox" aria-label="Návrhy míst" hidden></ul>
+            </div>
+            <button type="button" class="icon-btn" data-gps title="Moje poloha (GPS)" aria-label="Použít moji polohu z GPS">
+              <svg class="ic"><use href="#i-gps"/></svg>
+            </button>
+            <button type="button" class="icon-btn" data-pick="position" title="Vybrat v mapě" aria-label="Vybrat, odkud jedu, kliknutím do mapy">
+              <svg class="ic"><use href="#i-pin"/></svg>
+            </button>
+          </div>
+
+          <div class="trip-row" data-field="destination">
+            <span class="trip-dot dest" aria-hidden="true"></span>
+            <div class="place">
+              <label for="in-destination" class="sr-only">Kam jedeš</label>
+              <input id="in-destination" class="place-input" type="text" inputmode="search" enterkeyhint="search"
+                     placeholder="Kam jedeš?" role="combobox" aria-autocomplete="list"
+                     aria-expanded="false" aria-controls="sug-destination">
+              <ul id="sug-destination" class="suggestions" role="listbox" aria-label="Návrhy míst" hidden></ul>
+            </div>
+            <button type="button" class="icon-btn" data-pick="destination" title="Vybrat v mapě" aria-label="Vybrat cíl kliknutím do mapy">
+              <svg class="ic"><use href="#i-pin"/></svg>
+            </button>
+          </div>
+        </form>
+
+        <section id="status-card" class="status-card" aria-live="polite"></section>
+
+        <section id="list-section" class="list-section" hidden>
+          <div class="list-head">
+            <h2 id="list-title">Parkoviště v okolí cíle</h2>
+            <div class="segmented" role="radiogroup" aria-label="Řadit podle">
+              <button type="button" role="radio" aria-checked="true" data-sort="score">Nejlepší</button>
+              <button type="button" role="radio" aria-checked="false" data-sort="walk">Nejblíž cíli</button>
+              <button type="button" role="radio" aria-checked="false" data-sort="free">Nejvíc volných</button>
+            </div>
+          </div>
+
+          <ol id="lot-list" class="lot-list"></ol>
+
+          <ul class="legend" aria-label="Legenda barev">
+            <li><span class="swatch good"></span>volno skoro jistě</li>
+            <li><span class="swatch mid"></span>možná</li>
+            <li><span class="swatch bad"></span>spíš plno</li>
+            <li><span class="swatch unknown"></span>bez předpovědi</li>
+          </ul>
+        </section>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toasts" class="toasts" aria-live="assertive"></div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script type="module" src="js/app.js"></script>
 </body>
 </html>
