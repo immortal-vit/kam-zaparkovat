@@ -1,5 +1,5 @@
-# Vývoj B proti mocku ParkData. Až poběží skutečné A, nastavte PARKDATA_URL na něj
-# (ideálně oba projekty v jednom compose se sdílenou sítí).
+# Vývoj B proti mocku ParkData. Proti skutečnému A: v .env nastav PARKDATA_URL, PARKDATA_API_KEY,
+# WEBHOOK_SECRET a PUBLIC_URL (ideálně oba projekty v jednom compose se sdílenou sítí).
 services:
   kam-zaparkovat:
     build: .
@@ -7,6 +7,8 @@ services:
     env_file: [.env.example]
     environment:
       PARKDATA_URL: http://parkdata-mock:4000
+      PUBLIC_URL: http://kam-zaparkovat:3000
+    volumes: ["outbox:/app/data"]
     depends_on: [parkdata-mock]
 
   parkdata-mock:
@@ -14,3 +16,6 @@ services:
     command: ["node", "dist/mock/run.js"]
     ports: ["4000:4000"]
     env_file: [.env.example]
+
+volumes:
+  outbox:

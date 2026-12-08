@@ -6,26 +6,40 @@ Doporučuje řidiči v reálném čase, kde zaparkovat poblíž cíle. Spojení 
 
 ```bash
 npm install
-npm run mock:parkdata   # mock ParkData na :4000 (dokud neběží skutečné A)
-npm run dev             # server B na :3000 (WS na /ws, testovací stránka na /)
+cp .env.example .env    # Windows: copy .env.example .env
+npm run mock:parkdata   # mock ParkData na :4000 (když neběží skutečné A)
+npm run dev             # server B na :3000 (WS na /ws, frontend na /)
 npm test                # unit + integrační testy (proti mocku)
 ```
 
 Přes Docker: `docker compose up --build`. Spustí B i mock.
 
-Konfigurace jde přes proměnné prostředí, viz `.env.example`. Proti skutečnému A stačí nastavit `PARKDATA_URL` a `PARKDATA_API_KEY`.
+### Proti skutečnému ParkData (A)
+
+V `.env` nastav:
+
+| Proměnná | Hodnota |
+|---|---|
+| `PARKDATA_URL` | adresa A, např. `http://localhost:8000` |
+| `PARKDATA_API_KEY` | stejná hodnota jako `B_API_KEY` v `.env` u A |
+| `WEBHOOK_SECRET` | stejná hodnota jako `WEBHOOK_SECRET` u A |
+| `PUBLIC_URL` | adresa, na které A vidí B (`http://localhost:3000` na jednom počítači, jinak IP tohoto počítače) |
+
+Pořadí spuštění je jedno. Když A ještě neběží, B registraci webhooku opakuje, dokud A nenaběhne.
 
 ## Struktura
 
 ```
 src/
   ws/         WebSocket vrstva: spojení, auth, heartbeat, směrování zpráv (žádná logika)
+  http/       POST /hooks/parkdata – příjem webhooků z A (podpis, deduplikace)
   services/   logika: geo (haversine), scoring (skóre + hystereze), session (stavový automat),
-              recommender (výpočet doporučení), lotStore (cache posledních dat z A)
-  clients/    klient na REST API ParkData (timeout, cache předpovědí, 429/Retry-After)
-mock/         mock ParkData podle kontraktu (+ /mock/... ovládání pro testy)
-public/       frontend (zatím ladicí stránka, nahradí ji B2)
-docs/         websocket.md – popis zpráv
+              recommender (výpočet doporučení), lotStore (poslední stav parkovišť),
+              lotSync (registrace webhooku, náhradní polling), outbox (události B → A s opakováním)
+  clients/    klient na REST API ParkData (timeout, cache předpovědí, limit požadavků, 429/Retry-After)
+mock/         mock ParkData – chová se jako API od A2 (+ /mock/... ovládání pro testy a prezentaci)
+public/       frontend (B2)
+docs/         popis WebSocket zpráv (B2)
 ```
 
 ## Skóre
@@ -48,11 +62,36 @@ Výchozí váhy jsou 0,6 / 0,25 / 0,15 a normalizují se na součet 1, takže sk
 
 SEARCHING (HLEDÁ) → NAVIGATING (NAVIGUJE) → PARKED (ZAPARKOVÁNO). Ze SEARCHING i NAVIGATING jde přejít do CANCELLED (ZRUŠENO). Když se zvolené parkoviště zaplní, relace se vrátí NAVIGATING → SEARCHING a klient dostane náhradu. Nepovolený přechod vrátí `INVALID_STATE`. Podrobnosti jsou v [docs/websocket.md](docs/websocket.md).
 
-## Když ParkData neběží
+## Napojení na ParkData
 
-B použije poslední známá data (`stale: true` + stáří), řadí jen podle vzdálenosti a klientům pošle `warning PARTNER_UNAVAILABLE`. Po obnovení pošle `PARTNER_RECOVERED`. Data z A se obnovují pollingem každých `PARKDATA_POLL_MS`.
+| Směr | Co | Jak |
+|---|---|---|
+| B → A | parkoviště | při startu `GET /api/v1/lots`, pak jen změny z webhooků |
+| B → A | předpověď | `GET /api/v1/lots/{id}/forecast?at=<čas příjezdu>`, cache 30 s, zahodí se při změně obsazenosti |
+| B → A | příjezd / odjezd | `POST /api/v1/lots/{id}/events` (`arrival` při `parked`, `departure` když řidič z PARKED pošle nový `subscribe`) |
+| B → A | registrace | při startu `POST /api/v1/webhooks` s `PUBLIC_URL/hooks/parkdata`; opakuje se, dokud A nenaběhne |
+| A → B | změna obsazenosti | `POST /hooks/parkdata`: ověří `X-Signature` (HMAC-SHA256 surového těla), zahodí duplicitní `X-Event-Id`, hned odpoví 200; starší zprávu (podle `timestamp`) než už použitou ignoruje |
+| A → B | ping při registraci | odpoví 200 |
+
+- **Limit požadavků:** A pustí 60 požadavků za minutu na klíč. B se drží pod 50 (`PARKDATA_MAX_RPM`) a na `429` čeká podle `Retry-After`. Když limit dojde, doporučení se spočítá z aktuálního stavu (`lowConfidence: true`).
+- **Události B → A s opakováním:** každá dostane `eventId` (`b-<uuid>`) hned při vzniku. Když se nepodaří odeslat, uloží se do `data/outbox.json` a posílá se znovu se **stejným** `eventId` (1 s, 2 s, 4 s … max 60 s), takže ji A započítá jen jednou. Fronta přežije i restart B. Když událost A odmítne (např. `CAPACITY_EXCEEDED`), zahodí se.
+- **Plné parkoviště** se nedoporučuje, i kdyby předpověď slibovala volno.
+
+## Když partner neběží
+
+| Situace | Co B udělá |
+|---|---|
+| A neběží | pozná to do 10 s (`GET /health`) nebo při prvním neúspěšném volání. Použije poslední data se `stale: true` a stářím, řadí jen podle vzdálenosti a klientům pošle `warning PARTNER_UNAVAILABLE`, po obnovení `PARTNER_RECOVERED` |
+| 60 s nepřijde webhook | přepne na polling `GET /lots` každých 15 s a zkouší se znovu registrovat (A mohlo odběratele označit jako `inactive`). S prvním dalším webhookem se vrátí |
+| A neběží při startu B | registraci a načtení parkovišť opakuje každých 5 s |
+| událost do A neprojde | uloží ji a opakuje se stejným `eventId` |
+| duplicitní webhook | podle `X-Event-Id` ho zahodí |
 
 ## Stav (B1)
 
-- [x] do 1. 12.: WS server, auth, heartbeat, validace, skóre, hystereze, automat, mock ParkData, testy
-- [ ] do 4. 12.: webhooky z A (`POST /hooks/parkdata`, HMAC, dedup `X-Event-Id`, ping), registrace při startu, opakování událostí B → A se stejným `eventId`, přepnutí na polling po 60 s bez webhooku
+- [x] WS server, auth, heartbeat, validace, skóre, hystereze, stavový automat
+- [x] webhooky z A (podpis, deduplikace, ping, pořadí), registrace při startu s opakováním
+- [x] náhradní polling po 60 s bez webhooku, výpadek A (stale + warning), 429 / vlastní limit
+- [x] události B → A (příjezd, odjezd) s opakováním a stejným `eventId`, fronta v souboru
+- [x] mock ParkData podle skutečného API od A2, integrační testy (normální běh i výpadek)
+- [x] vyzkoušeno proti skutečnému ParkData (větev `a2-api`) včetně simulátoru A1 se scénářem `fill`
